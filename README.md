@@ -7,8 +7,83 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/release/python-3100/)
 [![GitHub Stars](https://img.shields.io/github/stars/NVIDIA-NeMo/Megatron-Bridge.svg?style=social&label=Star&cacheSeconds=14400)](https://github.com/NVIDIA-NeMo/Megatron-Bridge/stargazers/)
 
-[Documentation](https://docs.nvidia.com/nemo/megatron-bridge/latest/) | [Supported Models](#supported-models) | [Examples](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/examples) | [Contributing](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/main/CONTRIBUTING.md)
+[Multiplexing Training](#multiplexing-training) | [Documentation](https://docs.nvidia.com/nemo/megatron-bridge/latest/) | [Supported Models](#supported-models) | [Examples](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/examples) | [Contributing](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/main/CONTRIBUTING.md)
 </div>
+
+> [!IMPORTANT]
+> **Our Work — Colocated Multiplexing Training for Multimodal Models**
+>
+> This repository extends NeMo Megatron Bridge with an opt-in **multiplexing training runtime** under [`src/megatron/bridge/training/multiplexing/`](src/megatron/bridge/training/multiplexing/). It colocates multimodal encoders (vision / audio) and the language model on **every GPU** while enabling **independent parallel layouts (TP / PP / DP)**, layout-aware activation & gradient transport, flexible encoder scheduling (`deferred` / `interleaved`), and module-level host-device state offloading with memory-budget planning.
+
+<a id="multiplexing-training"></a>
+## 🚀 Multiplexing Training for Multimodal Models
+
+### Motivation & Core Design
+
+In standard multimodal training, vision and audio towers are coupled to the first pipeline stage and parallel grid of the language model—causing pipeline stage imbalance and redundant encoder compute across language TP ranks. Conversely, disaggregated designs split GPUs into separate encoder and language pools, reducing the effective capacity available to each component.
+
+**Multiplexing training** colocates all modules across all GPUs while decoupling their parallel configurations:
+
+- **Independent Colocated Layouts**: Vision, audio, and language modules each define their own `(TP, PP, DP)` layout over the same `world_size` via [`ModuleParallelLayout`](src/megatron/bridge/training/multiplexing/layout.py) and [`MultiplexingConfig`](src/megatron/bridge/training/multiplexing/config.py), without mutating Megatron-Core's global parallel state.
+- **Layout-Aware Input & Boundary Transport**: [`bridge/`](src/megatron/bridge/training/multiplexing/bridge/) redistributes raw multimodal inputs item-by-item from canonical language DP shards to encoder DP shards (`input_bridge.py`) and transfers forward activations (including DeepStack visual features and audio embeddings) and backward gradients across mismatched TP/PP/DP grids over frozen pre-built process groups (`layout_bridge.py`).
+- **Dual Encoder Schedules**:
+  - `deferred` (default, any language PP): three-phase step execution (all encoder forwards → language 1F1B → all encoder backwards).
+  - `interleaved` (language PP = 1): per-microbatch encoder forward → language forward/backward → encoder backward, bounding live encoder activations to a single micro-batch, with optional unequal `micro_batch_sizes`.
+- **Module-Level State Offloading & Memory Planning**: [`state_offload.py`](src/megatron/bridge/training/multiplexing/state_offload.py), [`state_budget.py`](src/megatron/bridge/training/multiplexing/state_budget.py), [`offload_plan.py`](src/megatron/bridge/training/multiplexing/offload_plan.py), and [`recompute_plan.py`](src/megatron/bridge/training/multiplexing/recompute_plan.py) support per-module parameter/gradient/Adam offloading in pinned host memory, copy-stream overlapped prefetch and write-back with configurable GPU residency caps, partial MLP recomputation, and profile-driven mixed memory-budget planning.
+- **Pluggable Model Support & Isolated RNG**: Supports **Qwen3-VL** (vision + DeepStack) and **Qwen3-Omni Thinker** (vision + DeepStack + audio, with HF or TP/PP Megatron towers) via [`adapters.py`](src/megatron/bridge/training/multiplexing/adapters.py), with isolated CPU/CUDA encoder RNG streams ([`rng.py`](src/megatron/bridge/training/multiplexing/rng.py)) and native Bridge training callback compatibility.
+
+### Code Structure
+
+| Component | Path | Role |
+|---|---|---|
+| Config & Layouts | [`config.py`](src/megatron/bridge/training/multiplexing/config.py), [`layout.py`](src/megatron/bridge/training/multiplexing/layout.py) | `MultiplexingConfig` validation and static `ModuleParallelLayout` rank mapping |
+| Boundary Transport | [`bridge/`](src/megatron/bridge/training/multiplexing/bridge/) | Item-level input partitioning (`input_bridge.py`), cross-layout activation/gradient bridge (`layout_bridge.py`, `roles.py`, `payload.py`, `shape_negotiation.py`) |
+| Training Runtime | [`runtime.py`](src/megatron/bridge/training/multiplexing/runtime.py), [`microbatches.py`](src/megatron/bridge/training/multiplexing/microbatches.py) | Opt-in `pretrain_multiplexing` loop (`deferred` & `interleaved` schedules, unequal micro-batch collation & loss scaling) |
+| Model Adapters & RNG | [`adapters.py`](src/megatron/bridge/training/multiplexing/adapters.py), [`qwen3_vl.py`](src/megatron/bridge/training/multiplexing/qwen3_vl.py), [`rng.py`](src/megatron/bridge/training/multiplexing/rng.py) | Qwen3-VL & Qwen3-Omni thinker adapters, parameter-free boundary cache, isolated `EncoderRNG` |
+| State Offload & Planners | [`state_offload.py`](src/megatron/bridge/training/multiplexing/state_offload.py), [`state_budget.py`](src/megatron/bridge/training/multiplexing/state_budget.py), [`offload_plan.py`](src/megatron/bridge/training/multiplexing/offload_plan.py), [`recompute_plan.py`](src/megatron/bridge/training/multiplexing/recompute_plan.py) | Per-module state migration, overlapped copy-stream prefetch/write-back, profile-driven offload & partial MLP recompute planning |
+| Examples & Tests | [`qwen3_vl/compare_training.py`](examples/models/qwen/qwen3_vl/compare_training.py), [`qwen3_omni/compare_training.py`](examples/models/qwen/qwen3_omni/compare_training.py), [`tests/unit_tests/training/multiplexing/`](tests/unit_tests/training/multiplexing/) | Matched native / DistTrain / multiplexing entrypoints, unit tests, and [functional test](tests/functional_tests/test_groups/training/test_pretrain_multiplexing.py) |
+
+### Quick Start
+
+Enable multiplexing directly on any supported model configuration before calling `pretrain()`:
+
+```python
+cfg.model.multiplexing.use_multiplexing = True
+cfg.model.multiplexing.encoder_tensor_model_parallel_size = 1
+cfg.model.multiplexing.encoder_pipeline_model_parallel_size = 1  # >1 supported for Megatron Qwen3-Omni towers
+cfg.model.multiplexing.encoder_schedule = "interleaved"          # "deferred" (any LLM PP) or "interleaved" (LLM PP=1)
+cfg.dist.use_decentralized_pg = True
+cfg.dist.use_gloo_process_groups = False
+
+# Optional: module-level state offloading & overlap
+# cfg.model.multiplexing.module_state_offload = True
+# cfg.model.multiplexing.module_state_offload_overlap = True
+# cfg.model.multiplexing.module_state_offload_budget = True
+```
+
+Run a matched multiplexing example or the unit test suite:
+
+```bash
+# Qwen3-VL multiplexing training (8 GPUs)
+uv run python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  examples/models/qwen/qwen3_vl/compare_training.py \
+  --mode multiplexing --encoder-tp 1 --language-tp 1 --language-pp 2 \
+  --num-layers 12 --train-iters 20
+
+# Qwen3-Omni thinker multiplexing training (8 GPUs)
+uv run python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  examples/models/qwen/qwen3_omni/compare_training.py \
+  --mode multiplexing --hf-model /path/to/Qwen3-Omni-30B-A3B-Instruct \
+  --model-size 1b-1b-3b --encoder-tp 1 --language-tp 2 --language-pp 1 \
+  --sequence-parallel --mux-encoder-schedule interleaved --train-iters 8
+
+# Multiplexing unit tests
+uv run python -m pytest tests/unit_tests/training/multiplexing/
+```
+
+For additional Qwen3-VL multiplexing design details, see [`examples/models/qwen/qwen3_vl/README.multiplexing.md`](examples/models/qwen/qwen3_vl/README.multiplexing.md).
+
+---
 
 ## 📣 News
 - [11/05/2026] [**ERNIE-5.5-Flash-Base**](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/examples/models/ernie55) is now merged on **main**! See the [examples README](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/examples/models/ernie55/README.md) for sft training details.
