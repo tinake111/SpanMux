@@ -1,0 +1,7 @@
+__pycache__/
+.tools/
+.cache/
+.pytest_cache/
+.ruff_cache/
+artifacts/
+
